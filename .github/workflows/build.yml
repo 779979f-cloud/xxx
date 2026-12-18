@@ -1,0 +1,201 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: بناء تطبيق أندرويد (تجميع شامل للأخطاء)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: تحميل الكود
+        uses: actions/checkout@v4
+
+      - name: إعداد بايثون
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: إعداد Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: تثبيت الحزم النظامية المطلوبة للبناء
+        continue-on-error: true
+        run: |
+          {
+            sudo apt-get update
+            sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip \
+              autoconf automake libtool pkg-config zlib1g-dev \
+              libncurses5-dev libncursesw5-dev libtinfo5 cmake \
+              libffi-dev libssl-dev ccache
+          } 2>&1 | tee -a apt.log
+          echo "apt_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: تثبيت buildozer و cython
+        continue-on-error: true
+        run: |
+          {
+            python -m pip install --upgrade pip
+            pip install "buildozer==1.5.0" "cython==0.29.36"
+          } 2>&1 | tee -a pip_tools.log
+          echo "pip_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: تخزين مؤقت لمجلد buildozer
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-v3-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      - name: تهيئة Android SDK و Build-Tools المستقرة
+        continue-on-error: true
+        run: |
+          {
+            export JAVA_HOME="${JAVA_HOME:-/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-2/x64}"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            java -version
+
+            SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            if [ ! -d "$SDK_ROOT/cmdline-tools/latest" ]; then
+              curl -sSL -o /tmp/cmdlinetools.zip \
+                https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              unzip -q /tmp/cmdlinetools.zip -d "$SDK_ROOT/cmdline-tools"
+              mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            fi
+
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+              "platform-tools" \
+              "platforms;android-33" \
+              "build-tools;33.0.2"
+
+            # توافق المسار القديم الذي يبحث عنه Buildozer
+            mkdir -p "$SDK_ROOT/tools"
+            cp -rn "$SDK_ROOT/cmdline-tools/latest/"* "$SDK_ROOT/tools/" 2>/dev/null || true
+            ls -la "$SDK_ROOT/tools/bin/sdkmanager"
+          } 2>&1 | tee -a sdk.log
+          echo "sdk_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: بناء ملف APK
+        id: build_apk
+        continue-on-error: true
+        timeout-minutes: 210
+        run: |
+          export JAVA_HOME="${JAVA_HOME:-/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-2/x64}"
+          export ANDROIDSDK="$HOME/.buildozer/android/platform/android-sdk"
+          export ANDROID_HOME="$ANDROIDSDK"
+          export ANDROID_SDK_ROOT="$ANDROIDSDK"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          yes | buildozer -v android debug 2>&1 | tee build.log
+          echo "buildozer_exit=${PIPESTATUS[1]}" >> "$GITHUB_ENV"
+
+      - name: تجميع كل الأخطاء في ملف واحد
+        if: always()
+        run: |
+          touch apt.log pip_tools.log sdk.log build.log
+
+          {
+            echo "=================================================="
+            echo "التقرير الموحد لجميع أخطاء البناء - $(date -u)"
+            echo "apt_exit=${apt_exit:-unknown} | pip_exit=${pip_exit:-unknown} | sdk_exit=${sdk_exit:-unknown} | buildozer_exit=${buildozer_exit:-unknown}"
+            echo "=================================================="
+            echo ""
+            if ls bin/*.apk >/dev/null 2>&1; then
+              echo "✅ النتيجة: تم إنتاج ملف APK"
+              ls -lh bin/*.apk
+            else
+              echo "❌ النتيجة: لم يتم إنتاج ملف APK"
+            fi
+            echo ""
+            echo "--- [1] أخطاء APT ---"
+            grep -nEi "error:|err:|failed|unable to locate|e: " apt.log | sort -u || true
+            echo ""
+            echo "--- [2] أخطاء PIP / Cython / Buildozer ---"
+            grep -nEi "error:|exception|traceback|failed|no matching distribution|command failed" pip_tools.log | sort -u || true
+            echo ""
+            echo "--- [3] أخطاء SDK Manager ---"
+            grep -nEi "warning: failed|error:|exception|failed to find|aidl not found|linkageerror|unsupportedclassversionerror|does not exist" sdk.log | sort -u || true
+            echo ""
+            echo "--- [4] أخطاء Buildozer / P4A / Gradle / NDK (بدون الأسطر الطويلة) ---"
+            grep -nEi "error:|error |exception|traceback|failed|no such file|cannot find|fatal|command failed|build failed|aidl not found|warning: failed|does not exist" build.log | cut -c1-300 | sort -u | head -n 300 || true
+            echo ""
+            echo "--- [5] آخر 80 سطراً من build.log ---"
+            tail -n 80 build.log | cut -c1-300 || true
+          } > all_errors_report.txt
+
+          cp all_errors_report.txt errors_summary.txt
+          tail -n 3000 build.log > build_tail.txt || true
+          cat all_errors_report.txt
+
+      - name: عرض التقرير الموحد في ملخص التشغيل
+        if: always()
+        run: |
+          {
+            echo "## 📋 التقرير الموحد للأخطاء"
+            echo '```text'
+            head -c 60000 all_errors_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: فحص ملف APK قبل النشر
+        if: always()
+        continue-on-error: true
+        run: |
+          if ls bin/*.apk >/dev/null 2>&1; then
+            echo "APK files ready for release:"
+            ls -lh bin/*.apk
+          else
+            echo "No APK to upload to release."
+          fi
+
+      - name: نشر Release بملف APK الحقيقي
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ShopManager Build #${{ github.run_number }}
+          files: bin/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: رفع APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShopManager-APK
+          path: bin/*.apk
+          if-no-files-found: ignore
+
+      - name: رفع التقرير الموحد والسجلات
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-and-errors
+          path: |
+            all_errors_report.txt
+            errors_summary.txt
+            build.log
+            build_tail.txt
+            apt.log
+            pip_tools.log
+            sdk.log
+
+      - name: إكمال المهمة حتى النهاية
+        if: always()
+        run: |
+          if ls bin/*.apk >/dev/null 2>&1; then
+            echo "🎉 اكتمل البناء وتم إنتاج APK."
+          else
+            echo "⚠️ اكتملت جميع الخطوات وتم جمع كافة الأخطاء في all_errors_report.txt"
+          fi
+          exit 0
